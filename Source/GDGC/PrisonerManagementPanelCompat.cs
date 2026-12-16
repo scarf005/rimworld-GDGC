@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
 using HarmonyLib;
@@ -12,11 +13,18 @@ internal static class PrisonerManagementPanelCompat {
     private const string RaceUtilsTypeName = "PrisonerManagementPanel.Utils.RaceUtils";
     private const string StorageTypeName = "PrisonerManagementPanel.Surgery.PawnSurgeryPolicyStorage";
 
+    // Only surgery policies resolve the marker; prisoner interaction tabs match pawn.def and would show a dead tab.
+    private const string RaceSelectionMethodName = "PrisonerManagementPanel.Surgery.Dialog_ManageSurgeryPolicies:DoRaceSelection";
+    private const string RecipeFilterLoadMethodName = "PrisonerManagementPanel.Surgery.RecipeFilter:ExposeData";
+
     private static readonly FieldInfo ThingDefField = AccessTools.Field(typeof(Thing), nameof(Thing.def));
     private static readonly MethodInfo PawnRaceMatchMethod =
         AccessTools.Method(typeof(PrisonerManagementPanelCompat), nameof(IsPawnRaceMatch));
+    private static readonly MethodInfo AppendMarkerMethod =
+        AccessTools.Method(typeof(PrisonerManagementPanelCompat), nameof(AppendMarker));
 
     private static MethodInfo? prisonerManagementPanelRaceMatchMethod;
+    private static MethodInfo? getAllRacesMethod;
 
     internal static void Apply(Harmony harmony) {
         if (AccessTools.TypeByName(RaceUtilsTypeName) is not { } raceUtilsType
@@ -24,16 +32,19 @@ internal static class PrisonerManagementPanelCompat {
             return;
         }
 
-        var getAllRacesMethod = AccessTools.Method(raceUtilsType, "GetAllRaces");
+        getAllRacesMethod = AccessTools.Method(raceUtilsType, "GetAllRaces");
         prisonerManagementPanelRaceMatchMethod = AccessTools.Method(raceUtilsType, "IsRaceMatch");
         var setPolicyMethod = AccessTools.Method(storageType, "SetPolicyForPawn");
         var updatePawnsMethod = AccessTools.Method(storageType, "UpdatePawnsWithPolicy");
+        var raceSelectionMethod = AccessTools.Method(RaceSelectionMethodName);
+        var recipeFilterLoadMethod = AccessTools.Method(RecipeFilterLoadMethodName);
         var transpilerMethod =
             AccessTools.Method(typeof(PrisonerManagementPanelCompat), nameof(RaceCheckTranspiler));
-        var racesPostfixMethod =
-            AccessTools.Method(typeof(PrisonerManagementPanelCompat), nameof(GetAllRacesPostfix));
+        var racesTranspilerMethod =
+            AccessTools.Method(typeof(PrisonerManagementPanelCompat), nameof(SurgeryRacesTranspiler));
 
-        if (getAllRacesMethod is null || prisonerManagementPanelRaceMatchMethod is null || setPolicyMethod is null || updatePawnsMethod is null) {
+        if (getAllRacesMethod is null || prisonerManagementPanelRaceMatchMethod is null || setPolicyMethod is null || updatePawnsMethod is null
+            || raceSelectionMethod is null || recipeFilterLoadMethod is null) {
             GDGCLog.Warning("[GDGC] Prisoner Management Panel was found, but its race-selection API is incompatible.");
             return;
         }
@@ -42,7 +53,9 @@ internal static class PrisonerManagementPanelCompat {
             var transpiler = new HarmonyMethod(transpilerMethod);
             harmony.Patch(setPolicyMethod, transpiler: transpiler);
             harmony.Patch(updatePawnsMethod, transpiler: transpiler);
-            harmony.Patch(getAllRacesMethod, postfix: new HarmonyMethod(racesPostfixMethod));
+            var racesTranspiler = new HarmonyMethod(racesTranspilerMethod);
+            harmony.Patch(raceSelectionMethod, transpiler: racesTranspiler);
+            harmony.Patch(recipeFilterLoadMethod, transpiler: racesTranspiler);
             GDGCLog.Message("[GDGC] Prisoner Management Panel compatibility loaded for MUGB goblins and hobgoblins.");
         } catch (Exception exception) {
             GDGCLog.Error($"[GDGC] Failed to patch Prisoner Management Panel: {exception}");
@@ -86,21 +99,16 @@ internal static class PrisonerManagementPanelCompat {
             ? GoblinExemption.IsMugbGoblin(pawn)
             : pawn is not null && pawn.def == selectedRace;
 
-    private static void GetAllRacesPostfix(ref IEnumerable<ThingDef>? __result) {
-        if (DefDatabase<ThingDef>.GetNamedSilentFail(MarkerDefName) is { } marker && __result is not null) {
-            __result = AppendMarker(__result, marker);
+    private static IEnumerable<CodeInstruction> SurgeryRacesTranspiler(IEnumerable<CodeInstruction> instructions) {
+        foreach (var instruction in instructions) {
+            yield return instruction;
+            if (instruction.Calls(getAllRacesMethod)) {
+                yield return new CodeInstruction(OpCodes.Call, AppendMarkerMethod);
+            }
         }
     }
 
-    private static IEnumerable<ThingDef> AppendMarker(IEnumerable<ThingDef> races, ThingDef marker) {
-        var containsMarker = false;
-        foreach (var race in races) {
-            containsMarker |= race == marker;
-            yield return race;
-        }
-
-        if (!containsMarker) {
-            yield return marker;
-        }
-    }
+    // GetAllRaces only returns defs with race properties, so it never already contains the marker.
+    private static IEnumerable<ThingDef> AppendMarker(IEnumerable<ThingDef> races) =>
+        DefDatabase<ThingDef>.GetNamedSilentFail(MarkerDefName) is { } marker ? races.Append(marker) : races;
 }
