@@ -35,28 +35,6 @@ internal static class GoblinExemption {
         "MUGB_AteGoblinMeatAsIngredientCannibal",
     ];
 
-    private static readonly HashSet<string> AlienExaltedThoughts = ["HAR_AlienRaces_Exalted", "HAR_AlienRaces_Exalted_Social"];
-
-    private static readonly HashSet<string> ExplicitMoralThoughts = [
-        "MUGB_PerformedLiveButchery",
-        "ButcheredHumanlikeCorpse",
-        "KnowButcheredHumanlikeCorpse",
-        "KnowColonistOrganHarvested",
-        "KnowGuestOrganHarvested",
-        "KnowPrisonerOrganHarvested",
-        "KnowColonistExecuted",
-        "KnowPrisonerExecuted",
-        "KnowPrisonerDiedInnocent",
-        "PrisonerBanishedToDie",
-        "SoldSlave_Know_Abhorrent_Mood",
-        "SoldSlave_Horrible",
-        "SoldSlave_Know_Horrible_Mood",
-        "SoldSlave_Disapproved",
-        "SoldSlave_Know_Disapproved_Mood",
-        "ColonistOrganHarvested",
-        "PrisonerOrganHarvested",
-    ];
-
     private static readonly string[] MoralNameFragments = [
         "OrganHarvest",
         "HarvestedOrgan",
@@ -74,8 +52,10 @@ internal static class GoblinExemption {
         "Tortur",
         "Vivisect",
         "Mutilat",
-        "LiveButcher",
         "SoldSlave",
+        "PrisonerBanishedToDie",
+        // Not "Slaughter": animal-slaughter precept memories pass the doer, so a goblin slaughterer would exempt them.
+        "LivestockSlaughter",
     ];
 
     internal static bool IsMugbGoblin(Pawn? pawn) =>
@@ -105,29 +85,25 @@ internal static class GoblinExemption {
         // Keep this observer-relative instead of changing RimWorld's global guilt tracker.
         return TreatsGoblinAsGuilty(receiver, victim)
             && IsNegativeMoodThought(thoughtDef)
-            && (ExplicitMoralThoughts.Contains(thoughtDef.defName)
-                || MoralNameFragments.Any(fragment => thoughtDef.defName.Contains(fragment, StringComparison.OrdinalIgnoreCase)));
+            && MoralNameFragments.Any(fragment => thoughtDef.defName.Contains(fragment, StringComparison.OrdinalIgnoreCase));
     }
-
-    internal static bool ShouldSuppressAlienExalted(Pawn? receiver, ThoughtDef? thoughtDef) =>
-        IsAlienExaltedFor(receiver, thoughtDef) && IsMugbGoblin(receiver);
-
-    internal static bool ShouldSuppressAlienExaltedSocial(Pawn? receiver, ThoughtDef? thoughtDef, Pawn? otherPawn) =>
-        IsAlienExaltedFor(receiver, thoughtDef) && IsMugbGoblin(otherPawn);
-
-    private static bool IsAlienExaltedFor(Pawn? receiver, ThoughtDef? thoughtDef) =>
-        thoughtDef is not null && AlienExaltedThoughts.Contains(thoughtDef.defName) && HasGoblinExceptionalism(receiver);
 
     private static bool IsNegativeMoodThought(ThoughtDef thoughtDef) =>
         thoughtDef.stages?.Any(stage => stage is { baseMoodEffect: < 0f }) == true;
 }
 
+// Every situational thought evaluation passes through these postfixes, so they are applied only when HAR defines the thoughts.
 [HarmonyPatch]
 internal static class AlienExaltedThought_Patch {
+    private static readonly ThoughtDef? Exalted = DefDatabase<ThoughtDef>.GetNamedSilentFail("HAR_AlienRaces_Exalted");
+    private static readonly ThoughtDef? ExaltedSocial = DefDatabase<ThoughtDef>.GetNamedSilentFail("HAR_AlienRaces_Exalted_Social");
+
+    private static bool Prepare() => Exalted is not null || ExaltedSocial is not null;
+
     [HarmonyPatch(typeof(ThoughtWorker), nameof(ThoughtWorker.CurrentState))]
     [HarmonyPostfix]
     private static void CurrentStatePostfix(ThoughtWorker __instance, Pawn p, ref ThoughtState __result) {
-        if (GoblinExemption.ShouldSuppressAlienExalted(p, __instance.def)) {
+        if (__instance.def == Exalted && GoblinExemption.HasGoblinExceptionalism(p) && GoblinExemption.IsMugbGoblin(p)) {
             __result = ThoughtState.Inactive;
         }
     }
@@ -135,7 +111,7 @@ internal static class AlienExaltedThought_Patch {
     [HarmonyPatch(typeof(ThoughtWorker), nameof(ThoughtWorker.CurrentSocialState))]
     [HarmonyPostfix]
     private static void CurrentSocialStatePostfix(ThoughtWorker __instance, Pawn p, Pawn otherPawn, ref ThoughtState __result) {
-        if (GoblinExemption.ShouldSuppressAlienExaltedSocial(p, __instance.def, otherPawn)) {
+        if (__instance.def == ExaltedSocial && GoblinExemption.HasGoblinExceptionalism(p) && GoblinExemption.IsMugbGoblin(otherPawn)) {
             __result = ThoughtState.Inactive;
         }
     }
@@ -153,18 +129,19 @@ public sealed class SpecialThingFilterWorker_OtherHumanlikeCorpse : SpecialThing
         thing is Corpse { InnerPawn: { RaceProps.Humanlike: true } pawn } && !GoblinExemption.IsMugbGoblin(pawn);
 }
 
+// Holds the victim of the action in progress, goblin or not: a non-goblin victim must shadow
+// TryGainMemory's other pawn, which precept memories set to the doer.
 internal static class VictimContext {
     [ThreadStatic]
     private static Stack<Pawn>? victims;
 
     internal static Pawn? Current => victims is { Count: > 0 } stack ? stack.Peek() : null;
 
-    internal static Pawn? PushIfGoblin(Pawn? pawn) {
-        if (pawn is null || !GoblinExemption.IsMugbGoblin(pawn)) {
-            return null;
+    internal static Pawn? Push(Pawn? pawn) {
+        if (pawn is not null) {
+            (victims ??= []).Push(pawn);
         }
 
-        (victims ??= []).Push(pawn);
         return pawn;
     }
 
@@ -175,39 +152,18 @@ internal static class VictimContext {
     }
 }
 
-[HarmonyPatch]
+// The ThoughtDef overload builds the memory and calls this one, so every memory passes through it once.
+[HarmonyPatch(typeof(MemoryThoughtHandler), nameof(MemoryThoughtHandler.TryGainMemory), typeof(Thought_Memory), typeof(Pawn))]
 internal static class MemoryThoughtHandler_TryGainMemory_Patch {
-    private static IEnumerable<MethodBase> TargetMethods() =>
-        AccessTools.GetDeclaredMethods(typeof(MemoryThoughtHandler)).Where(method => method.Name == nameof(MemoryThoughtHandler.TryGainMemory));
-
-    private static bool Prefix(MemoryThoughtHandler __instance, object?[] __args) {
-        var receiver = __instance.pawn;
-        ThoughtDef? thoughtDef = null;
-        Pawn? victim = null;
-
-        foreach (var arg in __args) {
-            switch (arg) {
-                case ThoughtDef def:
-                    thoughtDef = def;
-                    break;
-                case Thought_Memory memory:
-                    thoughtDef = memory.def;
-                    break;
-                case Pawn pawn when pawn != receiver:
-                    victim = pawn;
-                    break;
-            }
-        }
-
-        // During death/butchery/organ-harvest processing, the action context identifies the
-        // actual victim. Prefer it over TryGainMemory's optional "other pawn" argument, which
-        // can instead be the butcher, executioner, or another participant.
-        return !GoblinExemption.ShouldSuppress(receiver, thoughtDef, VictimContext.Current ?? victim);
-    }
+    // During death/butchery/organ-harvest processing, the action context identifies the
+    // actual victim. Prefer it over TryGainMemory's optional "other pawn" argument, which
+    // can instead be the butcher, executioner, or another participant.
+    private static bool Prefix(MemoryThoughtHandler __instance, Thought_Memory newThought, Pawn? otherPawn) =>
+        !GoblinExemption.ShouldSuppress(__instance.pawn, newThought.def, VictimContext.Current ?? otherPawn);
 }
 
 // Corpse.ButcherProducts is an iterator. A normal prefix/postfix only surrounds iterator creation,
-// while humanlike-butchery memories are generated during enumeration. Keep the goblin victim
+// while humanlike-butchery memories are generated during enumeration. Keep the victim
 // context active until the enumeration is disposed.
 [HarmonyPatch]
 internal static class Corpse_ButcherProducts_VictimContext_Patch {
@@ -216,14 +172,13 @@ internal static class Corpse_ButcherProducts_VictimContext_Patch {
             .Where(method => method.Name == nameof(Corpse.ButcherProducts) && typeof(IEnumerable<Thing>).IsAssignableFrom(method.ReturnType));
 
     private static void Postfix(Corpse? __instance, ref IEnumerable<Thing>? __result) {
-        var victim = __instance?.InnerPawn;
-        if (__result is not null && GoblinExemption.IsMugbGoblin(victim)) {
+        if (__result is not null && __instance?.InnerPawn is { } victim) {
             __result = EnumerateWithVictimContext(__result, victim);
         }
     }
 
-    private static IEnumerable<Thing> EnumerateWithVictimContext(IEnumerable<Thing> source, Pawn? victim) {
-        var state = VictimContext.PushIfGoblin(victim);
+    private static IEnumerable<Thing> EnumerateWithVictimContext(IEnumerable<Thing> source, Pawn victim) {
+        var state = VictimContext.Push(victim);
         try {
             foreach (var thing in source) {
                 yield return thing;
@@ -236,90 +191,65 @@ internal static class Corpse_ButcherProducts_VictimContext_Patch {
 
 internal static class DynamicVictimContextPatches {
     private static readonly HarmonyMethod PrefixMethod = new(typeof(DynamicVictimContextPatches), nameof(ContextPrefix));
-    private static readonly HarmonyMethod PostfixMethod = new(typeof(DynamicVictimContextPatches), nameof(ContextPostfix));
+    private static readonly HarmonyMethod SecondArgumentPrefixMethod = new(typeof(DynamicVictimContextPatches), nameof(SecondArgumentContextPrefix));
     private static readonly HarmonyMethod FinalizerMethod = new(typeof(DynamicVictimContextPatches), nameof(ContextFinalizer));
     private static readonly HarmonyMethod PreserveHumanlikeThoughtsPrefixMethod =
         new(typeof(DynamicVictimContextPatches), nameof(PreserveHumanlikeThoughtsPrefix));
 
     internal static void Apply(Harmony harmony) {
-        HashSet<MethodBase> patched = [];
-
         // Innocent-prisoner/responsibility memories are generated in the death path.
-        PatchNamedMethod(harmony, patched, typeof(Pawn), nameof(Pawn.Kill));
-        PatchNamedMethod(harmony, patched, typeof(ThoughtUtility), nameof(ThoughtUtility.GiveThoughtsForPawnOrganHarvested));
+        PatchNamedMethod(harmony, typeof(Pawn), nameof(Pawn.Kill));
+        PatchNamedMethod(harmony, typeof(ThoughtUtility), nameof(ThoughtUtility.GiveThoughtsForPawnOrganHarvested));
+
+        // Execution precept memories are recorded after the victim's Kill has returned.
+        PatchNamedMethod(harmony, typeof(ThoughtUtility), nameof(ThoughtUtility.GiveThoughtsForPawnExecuted));
 
         // Selling a pawn records SoldSlave after GiveSoldThingToTrader returns, so the
         // pawn cannot be recovered from the history event itself. Keep the sold pawn
         // in context for the resulting ideology memories.
-        PatchNamedMethod(harmony, patched, typeof(Tradeable_Pawn), nameof(Tradeable_Pawn.ResolveTrade));
+        PatchNamedMethod(harmony, typeof(Tradeable_Pawn), nameof(Tradeable_Pawn.ResolveTrade));
 
-        PatchNamedMethod(harmony, patched, AccessTools.TypeByName("MUGB.Recipe_ExtractFleshChunks"), "ApplyLiveButcheryConsequences");
+        PatchNamedMethod(harmony, AccessTools.TypeByName("MUGB.Recipe_ExtractFleshChunks"), "ApplyLiveButcheryConsequences");
+
+        // MUGB's livestock slaughter gives its memories after the execution, taking the butcher first and the victim second.
+        PatchNamedMethod(harmony, AccessTools.TypeByName("MUGB.Livestock.MUGB_LivestockUtility"), "ApplySlaughterThoughts", SecondArgumentPrefixMethod);
 
         // Keep ordinary human/HAR cannibalism memories intact for followers of the GDGC meme (KO: "단, 고블린은 제외").
         // MUGB's goblin-specific food memories are suppressed separately above.
-        var removeVanillaThoughts = AppDomain.CurrentDomain.GetAssemblies()
-            .Where(assembly => assembly.GetName().Name?.StartsWith("MUGB", StringComparison.OrdinalIgnoreCase) == true)
-            .SelectMany(LoadableTypes)
-            .Select(type => AccessTools.Method(type, "RemoveVanillaHumanlikeMeatThoughts"))
-            .OfType<MethodInfo>();
-        foreach (var method in removeVanillaThoughts) {
-            harmony.Patch(method, prefix: PreserveHumanlikeThoughtsPrefixMethod);
+        if (AccessTools.Method("MUGB.Thing_Ingested_GoblinFoodReaction_Patch:RemoveVanillaHumanlikeMeatThoughts") is { } removeVanillaThoughts) {
+            harmony.Patch(removeVanillaThoughts, prefix: PreserveHumanlikeThoughtsPrefixMethod);
         }
     }
 
-    private static IEnumerable<Type> LoadableTypes(Assembly assembly) {
-        try {
-            return assembly.GetTypes();
-        } catch (ReflectionTypeLoadException exception) {
-            return exception.Types.OfType<Type>();
-        }
-    }
-
-    private static void PatchNamedMethod(Harmony harmony, HashSet<MethodBase> patched, Type? type, string methodName) {
+    private static void PatchNamedMethod(Harmony harmony, Type? type, string methodName, HarmonyMethod? prefix = null) {
         if (type is null) {
             return;
         }
 
         foreach (var method in AccessTools.GetDeclaredMethods(type).Where(method => method.Name == methodName)) {
-            if (patched.Add(method)) {
-                harmony.Patch(method, prefix: PrefixMethod, postfix: PostfixMethod, finalizer: FinalizerMethod);
-            }
+            harmony.Patch(method, prefix: prefix ?? PrefixMethod, finalizer: FinalizerMethod);
         }
     }
 
     private static void ContextPrefix(object? __instance, object?[]? __args, ref Pawn? __state) =>
-        __state = VictimContext.PushIfGoblin(ExtractVictim(__instance, __args));
+        __state = VictimContext.Push(ExtractVictim(__instance, __args));
 
-    private static void ContextPostfix(Pawn? __state) => VictimContext.Pop(__state);
+    private static void SecondArgumentContextPrefix(Pawn? __1, ref Pawn? __state) => __state = VictimContext.Push(__1);
 
-    private static Exception? ContextFinalizer(Exception? __exception, Pawn? __state) {
-        // Harmony normally runs postfixes on successful completion. The finalizer clears context after exceptions.
-        if (__exception is not null) {
-            VictimContext.Pop(__state);
-        }
+    // Finalizers run after both normal returns and exceptions, and a void finalizer rethrows unchanged.
+    private static void ContextFinalizer(Pawn? __state) => VictimContext.Pop(__state);
 
-        return __exception;
-    }
-
+    // The static targets take the victim first and the doer second, so a goblin doer must not become the victim.
     private static Pawn? ExtractVictim(object? instance, object?[]? args) =>
         instance switch {
-            Pawn pawn when GoblinExemption.IsMugbGoblin(pawn) => pawn,
-            Corpse corpse => corpse.InnerPawn,
-            Tradeable_Pawn { thingsColony: { } things } when things.OfType<Pawn>().FirstOrDefault() is { } traded => traded,
-            _ => args?.Select(arg => arg switch {
-                Pawn pawn => pawn,
-                Corpse corpse => corpse.InnerPawn,
-                _ => null,
-            }).FirstOrDefault(GoblinExemption.IsMugbGoblin),
+            Pawn pawn => pawn,
+            Tradeable_Pawn { thingsColony: { } things } => things.OfType<Pawn>().FirstOrDefault(),
+            _ => args is [Pawn victim, ..] ? victim : null,
         };
 
-    private static bool PreserveHumanlikeThoughtsPrefix(object? __instance, object?[]? __args) =>
-        !GoblinExemption.HasGoblinExceptionalism(ExtractAnyPawn(__instance, __args));
-
-    private static Pawn? ExtractAnyPawn(object? instance, object?[]? args) =>
-        instance as Pawn
-        ?? args?.OfType<Pawn>().FirstOrDefault()
-        ?? (instance is null ? null : AccessTools.Field(instance.GetType(), "pawn")?.GetValue(instance) as Pawn);
+    // MUGB's RemoveVanillaHumanlikeMeatThoughts(Pawn pawn) is static.
+    private static bool PreserveHumanlikeThoughtsPrefix(object?[]? __args) =>
+        !GoblinExemption.HasGoblinExceptionalism(__args?.OfType<Pawn>().FirstOrDefault());
 }
 
 // MUGB tracks repeated goblin-meat consumption as pheromone conditioning, then promotes
@@ -339,8 +269,10 @@ internal static class GoblinPheromonePreferenceCompat {
             return;
         }
 
+        // MUGB's food and mood code asks HasPreference, so a pawn adapted before converting loses the
+        // adaptation on the next query instead of the next load. A skipped bool original returns false.
         PatchNamedMethods(harmony, preferenceUtilityType, GainConditioningPrefixMethod,
-            "TryGainConditioning", "ForceGainConditioning", "NotifyPreferenceGoblinFoodEaten");
+            "TryGainConditioning", "ForceGainConditioning", "NotifyPreferenceGoblinFoodEaten", "HasPreference");
         PatchNamedMethods(harmony, conditioningCompType, ConditioningGainPrefixMethod, "AddConditioning", "AddForcedConditioning");
         GDGCLog.Message("[GDGC] MUGB goblin pheromone adaptation is disabled for followers of the GDGC meme.");
     }
@@ -402,8 +334,7 @@ internal static class Wce2Compat {
     private const string RespectedGuiltyPreceptDefName = "WCE2_Torture_RespectedGuilty";
     private const string RespectedGuiltyDoerThoughtDefName = "WCE2_TorturedPrisonerGuiltyResponsibleRespected";
 
-    private static MethodInfo? giveTortureThoughts;
-    private static bool invoking;
+    private static Action<Pawn, Pawn?>? giveTortureThoughts;
     private static bool invocationErrorLogged;
 
     internal static void Apply(Harmony harmony) {
@@ -412,43 +343,35 @@ internal static class Wce2Compat {
             return;
         }
 
-        giveTortureThoughts = AccessTools.Method(tortureHelperType, TortureHelperMethodName, [typeof(Pawn), typeof(Pawn)]);
-        if (giveTortureThoughts is null) {
+        if (AccessTools.Method(tortureHelperType, TortureHelperMethodName, [typeof(Pawn), typeof(Pawn)]) is not { } tortureHelper) {
             GDGCLog.Warning("[GDGC] WCE2 was found, but WCE2_GiveThoughtsForPawnTortured(Pawn, Pawn) was not found. Flesh extraction torture compatibility is disabled.");
             return;
         }
 
-        var methods = AccessTools.GetDeclaredMethods(fleshExtractionType).Where(method => method.Name == "ApplyOnPawn").ToList<MethodInfo>();
-        if (methods.Count == 0 && AccessTools.Method(fleshExtractionType, "ApplyOnPawn") is { } inheritedMethod) {
-            methods.Add(inheritedMethod);
+        // Only the recipe's own override: an inherited RecipeWorker.ApplyOnPawn would turn every surgery into torture.
+        if (AccessTools.DeclaredMethod(fleshExtractionType, nameof(RecipeWorker.ApplyOnPawn),
+                [typeof(Pawn), typeof(BodyPartRecord), typeof(Pawn), typeof(List<Thing>), typeof(Bill)]) is not { } applyOnPawn) {
+            return;
         }
 
-        var postfix = new HarmonyMethod(typeof(Wce2Compat), nameof(FleshExtractionPostfix));
-        foreach (var target in methods) {
-            harmony.Patch(target, postfix: postfix);
-        }
-
-        if (methods.Count > 0) {
-            GDGCLog.Message("[GDGC] WCE2 compatibility loaded: MUGB flesh extraction counts as torture.");
-        }
+        giveTortureThoughts = AccessTools.MethodDelegate<Action<Pawn, Pawn?>>(tortureHelper);
+        harmony.Patch(applyOnPawn, postfix: new HarmonyMethod(typeof(Wce2Compat), nameof(FleshExtractionPostfix)));
+        GDGCLog.Message("[GDGC] WCE2 compatibility loaded: MUGB flesh extraction counts as torture.");
     }
 
-    private static void FleshExtractionPostfix(MethodBase? __originalMethod, object?[]? __args) {
-        if (invoking || giveTortureThoughts is null) {
+    // ApplyOnPawn(Pawn pawn, BodyPartRecord part, Pawn billDoer, ...): the patient is the victim and the bill doer the torturer.
+    // A failed extraction kills the patient, and WCE2's helper dereferences the needs RimWorld drops on death.
+    private static void FleshExtractionPostfix(Pawn? __0, Pawn? __2) {
+        if (giveTortureThoughts is null || __0 is not { Dead: false } victim) {
             return;
         }
 
-        var (victim, torturer) = ExtractSurgeryPawns(__originalMethod, __args);
-        if (victim is null) {
-            return;
-        }
-
-        var state = VictimContext.PushIfGoblin(victim);
-        invoking = true;
+        var torturer = __2;
+        var state = VictimContext.Push(victim);
         try {
             // Make MUGB_ExtractFleshChunks use WCE2's own torture-thought pipeline.
             // Non-goblins therefore keep WCE2's normal innocence/guilt result.
-            giveTortureThoughts.Invoke(null, [victim, torturer]);
+            giveTortureThoughts(victim, torturer);
 
             // The GDGC meme treats every MUGB goblin as guilty for that believer only.
             // Do not mutate Pawn_GuiltTracker because that would affect non-believers.
@@ -458,51 +381,12 @@ internal static class Wce2Compat {
         } catch (Exception exception) {
             if (!invocationErrorLogged) {
                 invocationErrorLogged = true;
-                GDGCLog.Error($"[GDGC] WCE2 flesh-extraction compatibility failed: {(exception as TargetInvocationException)?.InnerException ?? exception}");
+                GDGCLog.Error($"[GDGC] WCE2 flesh-extraction compatibility failed: {exception}");
             }
         } finally {
-            invoking = false;
             VictimContext.Pop(state);
         }
     }
-
-    private static (Pawn? victim, Pawn? torturer) ExtractSurgeryPawns(MethodBase? method, object?[]? args) {
-        if (args is null) {
-            return (null, null);
-        }
-
-        Pawn? victim = null;
-        Pawn? torturer = null;
-        if (method?.GetParameters() is { } parameters && parameters.Length == args.Length) {
-            foreach (var (parameter, arg) in parameters.Zip(args)) {
-                if (arg is not Pawn pawn) {
-                    continue;
-                }
-
-                var name = parameter.Name ?? "";
-                if (NameHas(name, "victim", "patient")) {
-                    victim = pawn;
-                } else if (NameHas(name, "torturer", "surgeon", "doctor")) {
-                    torturer = pawn;
-                }
-            }
-        }
-
-        // RimWorld surgery workers conventionally pass victim first and surgeon/torturer second.
-        // Use that ordering if parameter names were stripped or changed.
-        foreach (var pawn in args.OfType<Pawn>()) {
-            if (victim is null) {
-                victim = pawn;
-            } else if (torturer is null && pawn != victim) {
-                torturer = pawn;
-            }
-        }
-
-        return (victim, torturer);
-    }
-
-    private static bool NameHas(string name, params string[] fragments) =>
-        fragments.Any(fragment => name.Contains(fragment, StringComparison.OrdinalIgnoreCase));
 
     private static void GiveRespectedGuiltyDoerThought(Pawn? torturer) {
         if (torturer is not { Ideo: { } ideo, needs.mood: { } mood }
