@@ -53,5 +53,5 @@ enable: install
 
 # Remove build outputs
 clean:
-    rm -rf Source/GDGC/bin Source/GDGC/obj
-    rm -f 1.6/Assemblies/GDGC.dll 1.7/Assemblies/GDGC.dll
+    rm -rf Source/GDGC/bin Source/GDGC/obj {{legacy_dir}}
+    rm -f 1.6/Assemblies/GDGC.dll 1.6/Assemblies/GDGC.pdb 1.7/Assemblies/GDGC.dll
