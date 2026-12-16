@@ -18,6 +18,10 @@ public sealed class GDGCMod : Mod {
     public override void DoSettingsWindowContents(Rect inRect) {
         var listing = new Listing_Standard();
         listing.Begin(inRect);
+        listing.CheckboxLabeled("GDGC_ExemptGoblinCorpseObservation".Translate(), ref settings.exemptGoblinCorpseObservation,
+            "GDGC_ExemptGoblinCorpseObservationTip".Translate());
+        listing.CheckboxLabeled("GDGC_ExemptGoblinColonistKiller".Translate(), ref settings.exemptGoblinColonistKiller,
+            "GDGC_ExemptGoblinColonistKillerTip".Translate());
         listing.CheckboxLabeled("GDGC_DebugLogging".Translate(), ref settings.debugLogging, "GDGC_DebugLoggingTip".Translate());
         listing.End();
     }
@@ -26,7 +30,17 @@ public sealed class GDGCMod : Mod {
 public sealed class GDGCSettings : ModSettings {
     public bool debugLogging;
 
-    public override void ExposeData() => Scribe_Values.Look(ref debugLogging, "debugLogging", false);
+    // Read on every observation, so toggling it applies without a restart.
+    public bool exemptGoblinCorpseObservation = true;
+
+    // Read on every opinion re-evaluation, so toggling it applies without a restart.
+    public bool exemptGoblinColonistKiller = true;
+
+    public override void ExposeData() {
+        Scribe_Values.Look(ref debugLogging, "debugLogging", false);
+        Scribe_Values.Look(ref exemptGoblinCorpseObservation, "exemptGoblinCorpseObservation", true);
+        Scribe_Values.Look(ref exemptGoblinColonistKiller, "exemptGoblinColonistKiller", true);
+    }
 }
 
 internal static class GDGCLog {

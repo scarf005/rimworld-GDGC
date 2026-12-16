@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LanguageData>
   <GDGC_SettingsCategory>Goblins Don't Deserve Geneva Conventions</GDGC_SettingsCategory>
+  <GDGC_ExemptGoblinCorpseObservation>Exempt believers from seeing goblin corpses</GDGC_ExemptGoblinCorpseObservation>
+  <GDGC_ExemptGoblinCorpseObservationTip>Followers of goblin exceptionalism get no observed corpse or observed rotting corpse mood from goblin or hobgoblin corpses.</GDGC_ExemptGoblinCorpseObservationTip>
+  <GDGC_ExemptGoblinColonistKiller>Exempt killers of goblin colonists</GDGC_ExemptGoblinColonistKiller>
+  <GDGC_ExemptGoblinColonistKillerTip>Followers of goblin exceptionalism get no killed colonist opinion of whoever killed a goblin or hobgoblin colonist.</GDGC_ExemptGoblinColonistKillerTip>
   <GDGC_DebugLogging>Enable debug logging</GDGC_DebugLogging>
   <GDGC_DebugLoggingTip>Write GDGC diagnostic messages to the RimWorld log.</GDGC_DebugLoggingTip>
 </LanguageData>

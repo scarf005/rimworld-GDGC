@@ -1,10 +1,13 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using HarmonyLib;
 using RimWorld;
+using RimWorld.Planet;
 using Verse;
+using Verse.AI.Group;
 
 namespace GDGC;
 
@@ -17,6 +20,7 @@ public static class Bootstrap {
         GoblinPheromonePreferenceCompat.Apply(harmony);
         Wce2Compat.Apply(harmony);
         PrisonerManagementPanelCompat.Apply(harmony);
+        AlienRacesCompat.Apply(harmony);
         GDGCLog.Message("[GDGC] Goblin-exception logic loaded. The exemption requires the GDGC meme and an MUGB goblin target.");
     }
 }
@@ -35,7 +39,7 @@ internal static class GoblinExemption {
         "MUGB_AteGoblinMeatAsIngredientCannibal",
     ];
 
-    private static readonly string[] MoralNameFragments = [
+    private static readonly SearchValues<string> MoralNameFragments = SearchValues.Create([
         "OrganHarvest",
         "HarvestedOrgan",
         "Butcher",
@@ -53,13 +57,18 @@ internal static class GoblinExemption {
         "Vivisect",
         "Mutilat",
         "SoldSlave",
+        "SoldPrisoner",
         "PrisonerBanishedToDie",
-        // Not "Slaughter": animal-slaughter precept memories pass the doer, so a goblin slaughterer would exempt them.
+        // Not "Slaughter", which also names animal and fish slaughter: only MUGB's livestock slaughter has a goblin victim.
         "LivestockSlaughter",
-    ];
+    ], StringComparison.OrdinalIgnoreCase);
 
+    // A slave or prisoner who watches livestock butchery fears for their own fate, whoever the victim was.
+    private static readonly HashSet<string> OwnFateThoughts = ["MUGB_WitnessedLivestockButchery", "MUGB_WitnessedLivestockResigned"];
+
+    // Mirrors MUGB's GoblinUtility.IsGoblin: only males count, so a female given goblin genes is a normal person.
     internal static bool IsMugbGoblin(Pawn? pawn) =>
-        pawn?.genes is { } genes
+        pawn is { genes: { } genes, gender: Gender.Male }
         && (genes.Xenotype is { } xenotype && GoblinXenotypes.Contains(xenotype.defName)
             || genes.GenesListForReading.Any(gene => gene is { Active: true, def: { } def } && GoblinCoreGenes.Contains(def.defName)));
 
@@ -78,43 +87,95 @@ internal static class GoblinExemption {
 
         // MUGB's four goblin-meat thoughts already encode that the consumed ingredient was goblin meat.
         if (GoblinFoodThoughts.Contains(thoughtDef.defName)) {
-            return IsNegativeMoodThought(thoughtDef);
+            return IsNegativeThought(thoughtDef);
         }
 
         // Every MUGB goblin/hobgoblin is ideologically guilty to followers of this meme.
         // Keep this observer-relative instead of changing RimWorld's global guilt tracker.
         return TreatsGoblinAsGuilty(receiver, victim)
-            && IsNegativeMoodThought(thoughtDef)
-            && MoralNameFragments.Any(fragment => thoughtDef.defName.Contains(fragment, StringComparison.OrdinalIgnoreCase));
+            && IsNegativeThought(thoughtDef)
+            && !OwnFateThoughts.Contains(thoughtDef.defName)
+            && thoughtDef.defName.AsSpan().ContainsAny(MoralNameFragments);
     }
 
-    private static bool IsNegativeMoodThought(ThoughtDef thoughtDef) =>
-        thoughtDef.stages?.Any(stage => stage is { baseMoodEffect: < 0f }) == true;
+    // A believer neither suffers over a goblin victim nor resents whoever did it.
+    private static bool IsNegativeThought(ThoughtDef thoughtDef) =>
+        thoughtDef.stages?.Any(stage => stage is { baseMoodEffect: < 0f } or { baseOpinionOffset: < 0f }) == true;
 }
 
-// Every situational thought evaluation passes through these postfixes, so they are applied only when HAR defines the thoughts.
-[HarmonyPatch]
-internal static class AlienExaltedThought_Patch {
-    private static readonly ThoughtDef? Exalted = DefDatabase<ThoughtDef>.GetNamedSilentFail("HAR_AlienRaces_Exalted");
-    private static readonly ThoughtDef? ExaltedSocial = DefDatabase<ThoughtDef>.GetNamedSilentFail("HAR_AlienRaces_Exalted_Social");
+// Optional Humanoid Alien Races compatibility for the exalted precept's "amazing aliens!" thoughts. HAR counts a
+// humanlike as an alien when its race ThingDef differs, and MUGB goblins share the Human ThingDef: goblins amaze only
+// a believer of another race, while a goblin believer is amazed by real aliens alone.
+internal static class AlienRacesCompat {
+    private static Func<ThingDef, ThingDef, bool>? differentRace;
 
-    private static bool Prepare() => Exalted is not null || ExaltedSocial is not null;
+    internal static void Apply(Harmony harmony) {
+        if (AccessTools.Method("AlienRace.Utilities:DifferentRace", [typeof(ThingDef), typeof(ThingDef)]) is not { } differentRaceMethod
+            || AccessTools.DeclaredMethod("AlienRace.ThoughtWorker_Precept_AlienRaces:ShouldHaveThought") is not { } mood
+            || AccessTools.DeclaredMethod("AlienRace.ThoughtWorker_Precept_AlienRaces_Social:ShouldHaveThought") is not { } social) {
+            return;
+        }
 
-    [HarmonyPatch(typeof(ThoughtWorker), nameof(ThoughtWorker.CurrentState))]
-    [HarmonyPostfix]
-    private static void CurrentStatePostfix(ThoughtWorker __instance, Pawn p, ref ThoughtState __result) {
-        if (__instance.def == Exalted && GoblinExemption.HasGoblinExceptionalism(p) && GoblinExemption.IsMugbGoblin(p)) {
+        differentRace = AccessTools.MethodDelegate<Func<ThingDef, ThingDef, bool>>(differentRaceMethod);
+        harmony.Patch(mood, postfix: new HarmonyMethod(typeof(AlienRacesCompat), nameof(MoodPostfix)));
+        harmony.Patch(social, postfix: new HarmonyMethod(typeof(AlienRacesCompat), nameof(SocialPostfix)));
+        GDGCLog.Message("[GDGC] HAR compatibility loaded: goblins do not count as amazing aliens for followers of the GDGC meme.");
+    }
+
+    // ShouldHaveThought(Pawn p): HAR stops at the first alien it finds, so rerun its scan without goblins.
+    private static void MoodPostfix(Pawn __0, ref ThoughtState __result) {
+        if (__result.Active && GoblinExemption.HasGoblinExceptionalism(__0)) {
+            __result = HasNonGoblinAlienCompany(__0);
+        }
+    }
+
+    // ShouldHaveThought(Pawn p, Pawn otherPawn): the believer's opinion of one pawn.
+    private static void SocialPostfix(Pawn __0, Pawn __1, ref ThoughtState __result) {
+        if (__result.Active && GoblinExemption.HasGoblinExceptionalism(__0) && GoblinExemption.IsMugbGoblin(__1)) {
             __result = ThoughtState.Inactive;
         }
     }
 
-    [HarmonyPatch(typeof(ThoughtWorker), nameof(ThoughtWorker.CurrentSocialState))]
-    [HarmonyPostfix]
-    private static void CurrentSocialStatePostfix(ThoughtWorker __instance, Pawn p, Pawn otherPawn, ref ThoughtState __result) {
-        if (__instance.def == ExaltedSocial && GoblinExemption.HasGoblinExceptionalism(p) && GoblinExemption.IsMugbGoblin(otherPawn)) {
+    // HAR's scopes in HAR's order: the lord, the caravan, then the map's spawned pawns of the same faction,
+    // or every non-hostile spawned pawn for a factionless pawn.
+    private static bool HasNonGoblinAlienCompany(Pawn p) =>
+        p.GetLord() is { } lord && AnyNonGoblinAlien(p, lord.ownedPawns, nonHostileOnly: false)
+        || p.GetCaravan() is { } caravan && AnyNonGoblinAlien(p, caravan.PawnsListForReading, nonHostileOnly: false)
+        || p.MapHeld is { } map && (p.Faction is { } faction
+            ? AnyNonGoblinAlien(p, map.mapPawns.SpawnedPawnsInFaction(faction), nonHostileOnly: false)
+            : AnyNonGoblinAlien(p, map.mapPawns.AllPawnsSpawned, nonHostileOnly: true));
+
+    // An indexed loop: situational thoughts are re-evaluated continually, so the scan must not allocate.
+    private static bool AnyNonGoblinAlien(Pawn p, IReadOnlyList<Pawn> pawns, bool nonHostileOnly) {
+        for (var index = 0; index < pawns.Count; index++) {
+            var other = pawns[index];
+            if (differentRace!(p.def, other.def) && !GoblinExemption.IsMugbGoblin(other) && !(nonHostileOnly && p.HostileTo(other))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+}
+
+// Tale opinions such as ExecutedPrisoner and SoldPrisoner are situational, not memories: the worker finds the other pawn's
+// latest tale of its TaleDef, and a double-pawn tale's second pawn is the victim.
+[HarmonyPatch(typeof(ThoughtWorker_Tale), "CurrentSocialStateInternal")]
+internal static class ThoughtWorker_Tale_Patch {
+    // Social thoughts are re-evaluated continually: look the tale up again only once the opinion is active for a believer.
+    private static void Postfix(ThoughtWorker __instance, Pawn p, Pawn other, ref ThoughtState __result) {
+        if (__result.Active && GoblinExemption.HasGoblinExceptionalism(p)
+            && Find.TaleManager.GetLatestTale(__instance.def.taleDef, other) is Tale_DoublePawn { secondPawnData.pawn: { } victim }
+            && (GoblinExemption.ShouldSuppress(p, __instance.def, victim) || IsExemptGoblinColonistKiller(p, __instance.def, victim))) {
             __result = ThoughtState.Inactive;
         }
     }
+
+    // Killing is no moral fragment: a goblin colonist's killer is forgiven only while the setting is on.
+    private static bool IsExemptGoblinColonistKiller(Pawn p, ThoughtDef def, Pawn victim) =>
+        (GDGCMod.CurrentSettings?.exemptGoblinColonistKiller ?? true)
+        && def.defName == "KilledColonist"
+        && GoblinExemption.TreatsGoblinAsGuilty(p, victim);
 }
 
 // MUGB goblins are Biotech xenotypes on the vanilla Human ThingDef, so a normal
@@ -127,6 +188,22 @@ public sealed class SpecialThingFilterWorker_MugbGoblinCorpse : SpecialThingFilt
 public sealed class SpecialThingFilterWorker_OtherHumanlikeCorpse : SpecialThingFilterWorker {
     public override bool Matches(Thing thing) =>
         thing is Corpse { InnerPawn: { RaceProps.Humanlike: true } pawn } && !GoblinExemption.IsMugbGoblin(pawn);
+}
+
+// Corpse.GiveObservedThought returns nothing: the observer records an ObservedLaying(Rotting)Corpse history event
+// with the corpse as its subject, and Corpses_Ugly's self-took comps turn it into the mood. Gating those comps'
+// thoughts leaves every other reaction to the event alone and only runs once an observation has produced an event.
+[HarmonyPatch(typeof(PreceptComp_SelfTookMemoryThought), nameof(PreceptComp_SelfTookMemoryThought.Notify_MemberTookAction))]
+internal static class GoblinCorpseObservation_Patch {
+    private static readonly ThoughtDef? ObservedCorpse = DefDatabase<ThoughtDef>.GetNamedSilentFail("ObservedLayingCorpse");
+    private static readonly ThoughtDef? ObservedRottingCorpse = DefDatabase<ThoughtDef>.GetNamedSilentFail("ObservedLayingRottingCorpse");
+
+    private static bool Prefix(PreceptComp_SelfTookMemoryThought __instance, HistoryEvent ev) =>
+        !((GDGCMod.CurrentSettings?.exemptGoblinCorpseObservation ?? true)
+          && __instance.thought is { } thought && (thought == ObservedCorpse || thought == ObservedRottingCorpse)
+          && ev.args.TryGetArg(HistoryEventArgsNames.Subject, out Corpse corpse)
+          && ev.args.TryGetArg(HistoryEventArgsNames.Doer, out Pawn observer)
+          && GoblinExemption.TreatsGoblinAsGuilty(observer, corpse.InnerPawn));
 }
 
 // Holds the victim of the action in progress, goblin or not: a non-goblin victim must shadow
@@ -157,9 +234,27 @@ internal static class VictimContext {
 internal static class MemoryThoughtHandler_TryGainMemory_Patch {
     // During death/butchery/organ-harvest processing, the action context identifies the
     // actual victim. Prefer it over TryGainMemory's optional "other pawn" argument, which
-    // can instead be the butcher, executioner, or another participant.
+    // can instead be the butcher, executioner, or another participant. A social memory's other pawn
+    // is always whom the opinion is about, usually the doer, and a precept's "knows" memory always gets
+    // the event's doer, so only the context names their victim.
     private static bool Prefix(MemoryThoughtHandler __instance, Thought_Memory newThought, Pawn? otherPawn) =>
-        !GoblinExemption.ShouldSuppress(__instance.pawn, newThought.def, VictimContext.Current ?? otherPawn);
+        !GoblinExemption.ShouldSuppress(__instance.pawn, newThought.def,
+            VictimContext.Current ?? (newThought is ISocialThought || KnowsMemoryThought_Patch.otherPawnIsDoer ? null : otherPawn));
+}
+
+// PreceptComp_KnowsMemoryThought gives every memory, mood or social, the event's doer as its other pawn:
+// a goblin who tortured or sold a human must not exempt believers from the human victim's memories.
+[HarmonyPatch(typeof(PreceptComp_KnowsMemoryThought), nameof(PreceptComp_KnowsMemoryThought.Notify_MemberWitnessedAction))]
+internal static class KnowsMemoryThought_Patch {
+    [ThreadStatic]
+    internal static bool otherPawnIsDoer;
+
+    private static void Prefix(ref bool __state) {
+        __state = otherPawnIsDoer;
+        otherPawnIsDoer = true;
+    }
+
+    private static void Finalizer(bool __state) => otherPawnIsDoer = __state;
 }
 
 // Corpse.ButcherProducts is an iterator. A normal prefix/postfix only surrounds iterator creation,
@@ -210,6 +305,9 @@ internal static class DynamicVictimContextPatches {
         PatchNamedMethod(harmony, typeof(Tradeable_Pawn), nameof(Tradeable_Pawn.ResolveTrade));
 
         PatchNamedMethod(harmony, AccessTools.TypeByName("MUGB.Recipe_ExtractFleshChunks"), "ApplyLiveButcheryConsequences");
+
+        // WCE2's torture events name only the torturer, and every torture recipe calls this helper with the victim first.
+        PatchNamedMethod(harmony, AccessTools.TypeByName("WarCrimesExpanded2.WCE2_ThoughtHelper"), "WCE2_GiveThoughtsForPawnTortured");
 
         // MUGB's livestock slaughter gives its memories after the execution, taking the butcher first and the victim second.
         PatchNamedMethod(harmony, AccessTools.TypeByName("MUGB.Livestock.MUGB_LivestockUtility"), "ApplySlaughterThoughts", SecondArgumentPrefixMethod);
@@ -367,7 +465,6 @@ internal static class Wce2Compat {
         }
 
         var torturer = __2;
-        var state = VictimContext.Push(victim);
         try {
             // Make MUGB_ExtractFleshChunks use WCE2's own torture-thought pipeline.
             // Non-goblins therefore keep WCE2's normal innocence/guilt result.
@@ -383,8 +480,6 @@ internal static class Wce2Compat {
                 invocationErrorLogged = true;
                 GDGCLog.Error($"[GDGC] WCE2 flesh-extraction compatibility failed: {exception}");
             }
-        } finally {
-            VictimContext.Pop(state);
         }
     }
 
