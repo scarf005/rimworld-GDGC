@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Reflection.Emit;
 using HarmonyLib;
 using RimWorld;
 using RimWorld.Planet;
@@ -176,6 +177,40 @@ internal static class ThoughtWorker_Tale_Patch {
         (GDGCMod.CurrentSettings?.exemptGoblinColonistKiller ?? true)
         && def.defName == "KilledColonist"
         && GoblinExemption.TreatsGoblinAsGuilty(p, victim);
+}
+
+// A gift pod records SoldSlave once per gifted humanlike, naming a random free colonist as the doer:
+// keep that pawn in context for its own event.
+[HarmonyPatch(typeof(TransportersArrivalAction_GiveGift), nameof(TransportersArrivalAction_GiveGift.Arrived))]
+internal static class GiftPodSoldSlave_Patch {
+    private static readonly MethodInfo RecordEvent = AccessTools.Method(typeof(HistoryEventsManager), nameof(HistoryEventsManager.RecordEvent));
+
+    // Arrived(...): `if (innerContainer[j] is Pawn pawn)` stores the pod's pawn before its only RecordEvent call.
+    private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) {
+        List<CodeInstruction> original = [.. instructions];
+        var matcher = new CodeMatcher(original).MatchEndForward(new CodeMatch(OpCodes.Isinst, typeof(Pawn)), new CodeMatch(instruction => instruction.IsStloc()));
+        if (matcher.IsValid) {
+            var loadPawn = CodeInstruction.LoadLocal(matcher.Instruction.LocalIndex());
+            matcher.MatchStartForward(new CodeMatch(instruction => instruction.Calls(RecordEvent)));
+            if (matcher.IsValid) {
+                return matcher.Set(OpCodes.Call, AccessTools.Method(typeof(GiftPodSoldSlave_Patch), nameof(RecordForGiftedPawn)))
+                    .Insert(loadPawn)
+                    .InstructionEnumeration();
+            }
+        }
+
+        GDGCLog.Warning("[GDGC] TransportersArrivalAction_GiveGift.Arrived changed: gifting goblin slaves by transport pod still upsets believers.");
+        return original;
+    }
+
+    private static void RecordForGiftedPawn(HistoryEventsManager manager, HistoryEvent historyEvent, bool canApplySelfTookThoughts, Pawn gifted) {
+        var state = VictimContext.Push(gifted);
+        try {
+            manager.RecordEvent(historyEvent, canApplySelfTookThoughts);
+        } finally {
+            VictimContext.Pop(state);
+        }
+    }
 }
 
 // MUGB goblins are Biotech xenotypes on the vanilla Human ThingDef, so a normal
